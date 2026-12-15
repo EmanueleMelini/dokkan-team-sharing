@@ -3698,18 +3698,113 @@ missioni solo sulla pagina dell'evento).
 
 Non è nel codice: lo imposta il proprietario in Firewall, senza deploy (le
 regole valgono subito) e il traffico bloccato non si paga. Su Hobby ci sono
-3 regole custom e 1 di rate limit.
+3 regole custom in tutto, e il rate limit ne occupa una; ogni regola però
+tiene più gruppi di condizioni in OR (AND dentro il gruppo), e i 10 blocchi
+di IP sono a parte. Vercel applica le regole custom nell'ordine della lista,
+poi i ruleset gestiti (Bot Protection, AI Bots): un Bypass salta le regole
+che stanno **sotto** di lui e tutti i ruleset gestiti, per questo sta per
+ultimo. Le espressioni del pannello non accettano `(?i)`.
 
-- **Regola custom, la coda lunga ai bot**: Request Path matches regex
-  `^/events/[0-9]+/(japan|t/)` **e** User-Agent matches regex
-  `(?i)(bot|crawl|spider|slurp|fetch|scrap|python|curl|wget|httpx|go-http|headless|bytespider|ahrefs|semrush|mj12|dotbot|petal|yandex|baidu|facebookexternalhit)`,
-  azione Deny. Fa il lavoro di robots.txt anche per chi non lo legge, e non
-  tocca `/events/japan`, `/api/`, le pagine evento, le carte e chi naviga.
-- **Ruleset gestiti**: quello dei crawler dei modelli linguistici su Deny.
-  Bot Protection su Log, non Challenge: Challenge fermerebbe la POST delle
-  Actions a `/api/revalidate` e il one-click dei provider di posta su
-  `/api/notifications/unsubscribe` (se lo si vuole, serve una regola custom
-  che fa Bypass di `/api/`). Attack Mode solo durante un picco.
+Le regole, in quest'ordine (configurazione del 15 dicembre 2026):
+
+1. **Deny, la coda lunga ai bot e gli scanner** (ci sono finite dentro le
+   due regole Deny di prima, per liberare uno slot). Gruppi in OR:
+   - Request Path matches `^/events/[0-9]+/(japan|t/)` **e** User-Agent
+     matches
+     `[a-zA-Z0-9_][Bb]ot[/;-]|[Cc]rawl|[Ss]pider|[Ss]lurp|[Ff]etch|[Ss]crap|[Pp]ython|[Ww]get|[Cc]url/|httpx|[Gg]o-http|[Hh]eadless|GPT|[Cc]laude|[Pp]erplexity|[Bb]ytespider|[Aa]hrefs|[Ss]emrush|MJ12|[Pp]etal|[Yy]andex|[Bb]aidu|[Bb]arkrowler`
+     **e** User-Agent does not match
+     `[Dd]iscord[Bb]ot|[Tt]witter[Bb]ot|[Ss]lack[Bb]ot|[Tt]elegram[Bb]ot|[Ww]hats[Aa]pp|facebookexternalhit|[Ll]inked[Ii]n[Bb]ot|[Rr]eddit[Bb]ot`.
+     Fa il lavoro di robots.txt anche per chi non lo legge, lascia passare
+     le anteprime dei link, e non tocca `/events/japan`, `/api/`, le
+     pagine evento, le carte e chi naviga;
+   - User-Agent matches `semrush|elevenlabs`, su tutto il sito;
+   - Request Path matches
+     `^/(wp-admin|wp-login\.php|wp-content|wp-includes|xmlrpc\.php|\.env|\.git|phpmyadmin|cgi-bin)`;
+   - Request Path matches `^/events/[^/]+/(japan|t/)` **e** User-Agent
+     matches
+     `[a-z0-9_]bot[/;-]|crawl|spider|slurp|googleother|ia_archiver|headless|python|curl/|wget/|go-http-client|scrapy|httpx|node-fetch|undici|okhttp|axios/|java/|libwww|meta-external|^node$`
+     **e** User-Agent does not match
+     `discordbot|twitterbot|slackbot|telegrambot|whatsapp|facebookexternalhit|facebot|redditbot|linkedinbot|skypeuripreview|microsoftpreview|embedly|iframely|mastodon`;
+   - Method equals POST **e** header `content-type` contains
+     `multipart/form-data` **e** header `content-length` matches
+     `^[0-9]{6,}$` **e** Request Path does not start with `/api/` (il
+     tampone per la DoS delle Server Actions, GHSA-p3m5).
+2. **Rate limit** (sotto).
+3. **Bypass, chi chiama il sito senza essere un browser**: senza, Bot
+   Protection su Challenge li fermerebbe. Gruppi in OR, ognuno con percorso
+   **e** metodo:
+   - `^/api/revalidate(\?.*)?$`, POST: le Actions che rinfrescano le
+     pagine dopo l'import (User-Agent `node`);
+   - `^/api/notifications/unsubscribe(\?.*)?$`, POST: il one-click dei
+     provider di posta (il GET resta al Challenge, e va bene: è un link);
+   - `^/api/cron/(purge|digest)(\?.*)?$`, GET: Vercel Cron, che la
+     documentazione esenta da Attack Mode ma non da Bot Protection;
+   - `^/api/v1/categories(\?.*)?$`, GET: l'app Android (HttpURLConnection,
+     non risolve un Challenge);
+   - `^/(opengraph-image\.png|twitter-image\.png|apple-icon\.png|icon\.svg|favicon\.ico|manifest\.webmanifest|offline\.html|sw\.js|pwa/[A-Za-z0-9._-]+\.png)(\?.*)?$`,
+     GET o HEAD: file statici; il manifest della PWA il browser lo scarica
+     senza cookie, quindi senza questo gruppo il Challenge lo fermerebbe
+     anche a chi l'ha superato;
+   - le anteprime dei link che Vercel non verifica: Method is any of GET,
+     HEAD **e** User-Agent matches
+     `[Dd]iscord[Bb]ot|[Rr]eddit[Bb]ot|[Tt]elegram[Bb]ot|[Ww]hats[Aa]pp|[Ss]lack[Bb]ot`
+     **e** Request Path matches
+     `^/(events|events/japan|events/[0-9]{1,18}(/japan)?(/t/[0-9]{1,18}(/p/[1-9][0-9]{0,5})?)?|events/[0-9]{1,18}/clears|cards/[0-9]{1,18}|users/[A-Za-z0-9_]{3,24}(/p/[1-9][0-9]{0,5})?|category-helper)?(\?.*)?$`:
+     la home, le liste, gli eventi con le viste Japan e tier (e le loro
+     pagine), la lista dei clear, le carte, i profili e la pagina dell'app.
+     Un User-Agent si falsifica, quindi un bot che si dichiara Discordbot
+     salta il Challenge su queste pagine; però non costa scritture ISR.
+     Next manda questi User-Agent fuori dalla cache e rende la pagina a
+     ogni richiesta (`HTML_LIMITED_BOT_UA_RE` in
+     `next/dist/shared/lib/router/utils/html-bots.js`: Discordbot,
+     redditbot, Slackbot, WhatsApp, e Telegram, che si presenta "like
+     TwitterBot"). Su Vercel la risposta ha `x-vercel-cache: BYPASS`,
+     verificato il 15 dicembre 2026. Il costo è CPU attiva: una pagina resa
+     senza cache sta sotto i 28 ms (tabella "Misure"), quindi un giro
+     completo delle circa 18.000 viste tier e Japan costerebbe meno di 10
+     minuti delle 4 ore al mese di Hobby. Se nel Firewall compare traffico
+     così, il gruppo si toglie.
+
+   Mai un Bypass di tutto `/api/`: `/api/me`, `/api/cards`,
+   `/api/equipment` e `/api/auth/*` le chiama solo il browser, e lì il
+   Challenge protegge. Un'API nuova chiamata da un programma va aggiunta
+   qui prima del rilascio. Dopo ogni modifica, con curl (solo percorsi di
+   API, nessuna scrittura ISR): `POST /api/revalidate` deve rispondere 401,
+   `POST /api/notifications/unsubscribe?t=v1.falso` 400,
+   `/api/cron/purge` 401, `/api/v1/categories` 200, e `/api/me` 429 con
+   `x-vercel-mitigated: challenge`. Un 403 con `x-vercel-mitigated: deny`
+   su un percorso del Bypass vuol dire che la regola è salvata con l'azione
+   sbagliata.
+
+- **Ruleset gestiti**: AI Bots su Deny (Vercel mette anche Applebot fra i
+  crawler dei modelli). **Bot Protection su Challenge** dal 15 dicembre
+  2026: un browser vero supera la prova da solo, un programma che scarica
+  pagine no, e la richiesta fermata non costa niente. I bot verificati
+  passano (Googlebot, Bingbot, le anteprime di X/Twitter, Facebook,
+  LinkedIn e Teams); Discordbot e Slackbot sono "non verificabili", e
+  redditbot, Telegram e WhatsApp non sono nella lista: le loro anteprime
+  passano solo per l'ultimo gruppo del Bypass, sulle pagine che elenca.
+  Con Challenge attivo `test:smoke` e `test/auth-smoke.sh` contro la
+  produzione non passano più: vanno lanciati solo in locale.
+- **Attack Mode** solo durante un picco, per un'ora al massimo: su Hobby
+  nessun Bypass vale contro di lui, quindi per quell'ora il rinfresco delle
+  pagine, il one-click, i cron e l'app Android non funzionano.
+- **Il picco del 14 dicembre 2026** (circa 113.000 scritture in un giorno):
+  una botnet su una cinquantina di connessioni di casa e mobili sparse per
+  il mondo (Pakistan, Costa d'Avorio, Sudafrica, Nigeria, Argentina...),
+  150-200 richieste per IP, un solo User-Agent (Windows,
+  `Chrome/152.0.0.0`, quello di serie di curl_cffi 0.17.0), 5.500
+  richieste a `/login` (il link "Sign in" di ogni pagina porta il `next`,
+  quindi circa una per pagina visitata) e migliaia di pagine con una o due
+  visite ciascuna. Niente rate limit per IP o blocco per ASN poteva
+  fermarla; Bot Protection l'aveva riconosciuta per circa il 70%. Il suo
+  JA4 (`t13d1517h2_8daaf6152771_cb7bf5808d99`) è quello del Chrome di
+  Google vero, dalla 152 alla 159, che le librerie di scraping copiano: mai
+  una regola sul solo JA4.
+- **Capire un picco**: Firewall → Traffic tiene le ultime 24 ore anche su
+  Hobby (Observability solo 12, i log un'ora). Si filtra per regola o per
+  azione e si raggruppa per ASN, User Agent, Request Path, IP o JA4, con i
+  conteggi: va guardato il giorno stesso.
 - **Rate limit**: percorso che comincia con `/events/` o `/cards/` (mai
   `/api/`), per esempio 120 richieste in 60 secondi per IP (o JA4), poi
   Deny o 429. Ferma gli scraper che ignorano robots.txt e i bot che provano
